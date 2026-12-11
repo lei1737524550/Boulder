@@ -1,0 +1,10 @@
+/boulder-remote
+/boulder-remote.exe
+*.room/
+*.session.json
+*.state.json
+*.key
+*.pem
+*.jks
+.env
+.env.*

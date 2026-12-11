@@ -1,0 +1,8 @@
+# Security notes
+
+- A shared application-wide XChaCha20-Poly1305 key is not a private identity key. Anyone with the shared key can decrypt or forge credential envelopes. The original key was embedded in deployed clients and must be treated as recoverable. It is removed from this source distribution, not rotated in deployed apps.
+- A separately provisioned key can protect credentials from outsiders without the key, but this does not provide individual peer authentication by itself. Do not advertise the envelope as end-to-end secret against other holders of that key.
+- QUIC traffic uses TLS 1.3 with certificate pinning. The credential exchange channel must be trusted: a substituted credential can substitute its certificate pin. Legacy credential decoding remains supported. The UDP framing key is derived from exchanged nonces and is not independent of the credential secrecy.
+- Session JSON files contain private keys, credentials and endpoint information. Although the code writes them with mode 0600 and creates a private room directory, they are not encrypted at rest. Never commit them, real credentials, deployment keys or signing material. Use a dedicated private state directory; starting a fresh room removes its associated `.room` directory.
+- STUN services receive networking metadata. Direct peers can see one another's IP endpoints. NAT, firewall and VPN routing may prevent connectivity.
+- No formal cryptographic audit, fuzzing, vulnerability scan, or current-version runtime regression test was completed. Treat this as a reviewable source snapshot, not a security-certified release.
