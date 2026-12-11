@@ -1,6 +1,6 @@
 # Boulder
 
-![Version](https://img.shields.io/badge/Version-1.0.1-65A30D?style=flat-square)
+![Version](https://img.shields.io/badge/Version-1.0.0-65A30D?style=flat-square)
 ![Terraria](https://img.shields.io/badge/Terraria-1.4.6.2-blue?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Android-3DDC84?style=flat-square)
 ![Architecture](https://img.shields.io/badge/Architecture-ARM64-orange?style=flat-square)
