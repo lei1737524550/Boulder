@@ -1,0 +1,248 @@
+Boulder — Floating Sliding Navigation Bar
+Design & Implementation Guide
+
+Reference: Nav Slide V1 frontend test snapshot corresponding to Boulder V2.4.0, with subsequent design refinements described separately. The V2.4.0 patch itself only changed the Android versionName.
+
+01. Design Objectives
+────────────────────────────────────────
+
+The bottom navigation bar is not a collection of four independently selected buttons, but a continuous navigation track.
+
+The green slider is a single, persistent, movable visual entity. Whether the user taps a navigation entry, drags the slider, or swipes the page content, the slider and page track share the same continuous position variable.
+
+The four equally sized navigation entries are Remote Multiplayer, Backpack, Wiki, and Settings. Entries display icons only while retaining accessible labels. Language changes, interface reconstruction, and window resizing should not interrupt the continuity of the slider.
+
+02. Floating Layout
+────────────────────────────────────────
+
+The navigation bar floats above the page content instead of occupying a dedicated bottom section of the layout. Content can scroll behind the bar and remain visible beneath and alongside it. Areas not covered by the bar remain interactive. The bar itself has a background; it does not need to be transparent.
+
+The system navigation bar is hidden by default in the subsequent design, and the bottom layout adapts to the safe area.
+
+Reference design parameters (CSS pixels):
+  Navigation bar design height: 48 px
+  Horizontal margins: 8 px
+  Bottom offset: 26 px + bottom safe area
+  Standard slider dimensions: 64 × 36 px
+  Maximum slider width: 90% of the navigation button width
+  Navigation bar corner parameter: 20 px
+  Slider corner parameter: 13 px
+  Additional content clearance: 12 px
+
+Actual dimensions are determined by layout measurements. A subsequent layout adjustment raised the navigation bar by 6 px (an offset changed from 8 to 14 px in that layout); this is not directly additive to the 26 px reference offset.
+
+Only the end of the scrollable content receives additional padding, ensuring that the last interactive element can scroll completely above the floating navigation bar.
+
+Core CSS implementation (reference snapshot):
+
+/* BOULDER_FLOATING_NAV_V1 */
+.shell{
+  --floating-nav-bottom:calc(26px + env(safe-area-inset-bottom,0px));
+  --floating-nav-height:48px;
+  --floating-nav-clearance:calc(var(--floating-nav-bottom) + var(--floating-nav-height) + 12px);
+  position:relative;
+  grid-template-rows:minmax(0,1fr);
+}
+#nav.nav{
+  position:absolute;
+  inset:auto 8px var(--floating-nav-bottom) 8px;
+  margin:0;
+  z-index:5;
+}
+/* Content scrolls behind the floating tray. Only an end-of-content spacer
+   ensures the last control can be scrolled entirely above the tray. */
+.pager-page>.wrap{padding-bottom:var(--floating-nav-clearance)}
+.pager-page{scroll-padding-bottom:var(--floating-nav-clearance)}
+.shell>.snack{bottom:var(--floating-nav-clearance)}
+
+03. Continuous-Curvature Geometry
+────────────────────────────────────────
+
+The navigation bar and slider use continuous-curvature corners rather than conventional circular rounded corners. Conventional rounded corners introduce an abrupt curvature change where straight edges meet circular arcs.
+
+This design uses two cubic Bézier segments per corner, with collinear control points at the straight-edge junctions so that curvature reaches zero there. The reference proportional constants are 0.1591035847 and 0.64. The radius is limited to half the smaller element dimension.
+
+The outline is generated dynamically from the actual element dimensions and corner parameter using CSS clip-path, rather than stretching a fixed-proportion SVG shape.
+
+Core JavaScript implementation:
+
+function continuousCornerPath(w,h,r){
+ const f=n=>Number(n.toFixed(3)), k=.1591035847;
+ r=Math.min(r,w/2,h/2); if(!(r>0))return 'none';
+ // Two cubic segments per corner. Both controls at the straight-edge join are collinear,
+ // making curvature zero at that join, unlike circular border-radius.
+ const corners=[[(x,y)=>[w-x,y]],[(x,y)=>[w-y,h-x]],[(x,y)=>[x,h-y]],[(x,y)=>[y,x]]];
+ const points=[[r,0],[.64*r,0],[2*k*r,0],[k*r,k*r],[0,2*k*r],[0,.64*r],[0,r]];
+ const pt=(fn,p)=>fn(...p).map(f).join(' ');
+ let d=`M ${f(r)} 0`;
+ for(const [fn] of corners){d+=' L '+pt(fn,points[0])+' C '+points.slice(1,4).map(p=>pt(fn,p)).join(' ')+' C '+points.slice(4).map(p=>pt(fn,p)).join(' ');}
+ return `path("${d} Z")`;
+}
+
+04. Unified State Model
+────────────────────────────────────────
+
+The page track and navigation slider share a continuous position variable p in [0, 3].
+
+  p = 0: Remote Multiplayer
+  p = 1: Backpack
+  p = 2: Wiki
+  p = 3: Settings
+
+Integer values represent complete page positions; fractional values represent intermediate transition states. For example, p = 1.5 represents the midpoint between Backpack and Wiki.
+
+Page track translation: -100 × p %.
+
+The slider position and dimensions are calculated through linear interpolation between adjacent navigation slots. The bar maintains only one slider DOM element (.nav-live-slider), rather than generating separate selection backgrounds for individual buttons. The slider sits behind the buttons and does not receive pointer events.
+
+Core JavaScript implementation:
+
+const navSurface=$('#nav');
+const navLiveSlider=document.createElement('span');navLiveSlider.className='nav-live-slider';navLiveSlider.setAttribute('aria-hidden','true');
+let navGesture=null,navIgnoreClick=false;
+function navSlots(){const r=navSurface.getBoundingClientRect();return [...navSurface.querySelectorAll('button[data-go]')].map(b=>{const q=b.querySelector('.indicator').getBoundingClientRect();return {b,x:q.left-r.left,y:q.top-r.top,w:q.width,h:q.height,c:q.left-r.left+q.width/2};});}
+function navPosition(slot,center=slot.c){
+ if(!(slot.w>0&&slot.h>0))return;
+ // Reattach the same layer after render() rebuilds the localized buttons.
+ if(!navLiveSlider.isConnected)navSurface.prepend(navLiveSlider);
+ const st=navLiveSlider.style,key=slot.w.toFixed(3)+'|'+slot.h.toFixed(3);
+ if(navLiveSlider.dataset.size!==key){st.width=slot.w+'px';st.height=slot.h+'px';st.clipPath=continuousCornerPath(slot.w,slot.h,13);navLiveSlider.dataset.size=key;}
+ st.transform=`translate3d(${center-slot.w/2}px,${slot.y}px,0)`;
+ navSurface.classList.add('nav-motion-ready');
+}
+
+function pagerDraw(p){pagerPos=pagerClamp(p);pagerTrack.style.transform=`translate3d(${-pagerPos*100}%,0,0)`;
+ const slots=motionSlots;if(slots.length===tabs.length){const i=Math.min(slots.length-2,Math.floor(pagerPos)),f=pagerPos-i,a=slots[i],b=slots[i+1],mix=(x,y)=>x+(y-x)*f;const slot={w:mix(a.w,b.w),h:mix(a.h,b.h),y:mix(a.y,b.y),c:mix(a.c,b.c)};navPosition(slot,slot.c);slots.forEach((s,j)=>s.b.style.setProperty('--nav-active-weight',String(Math.max(0,1-Math.abs(pagerPos-j))*100)+'%'));}
+ pagerSelect(Math.round(pagerPos));
+}
+
+Slider styling:
+
+/* BOULDER_NAV_SLIDE_V1 */
+#nav.nav-motion-ready::before{content:none!important;display:none!important}
+#nav>.nav-live-slider{position:absolute;left:0;top:0;display:block;pointer-events:none;z-index:0;background:var(--primary-container);border-radius:13px;transition:none!important;will-change:transform;transform-origin:0 0;}
+#nav.nav-motion-ready button .indicator{background:transparent!important;}
+
+Additional green outlines or independent selection backgrounds should not appear when tapping navigation entries, preserving the slider as a single visual entity. Accessible keyboard focus feedback should remain available.
+
+05. Tap Animation
+────────────────────────────────────────
+
+When a navigation entry is tapped, the slider moves continuously from its current position to the target position while the page track moves in synchronization. Neither component should jump directly to its destination or execute an independent animation, except when reduced motion is requested.
+
+The animation uses monotonic cubic Hermite interpolation with zero terminal velocity.
+
+Reference animation durations from an integer page position:
+  Adjacent page: 240 ms
+  Two-page transition: 270 ms
+  Three-page transition: 300 ms
+  Configured duration limit: 330 ms
+
+Duration formula (d is the signed distance in pages):
+  duration = min(330, 240 + 30 × max(0, |d| − 1)) ms
+
+Normalized interpolation function (u is normalized time):
+  f(u) = u × [m + u × (3 − 2m + u × (m − 2))]
+
+The initial slope m is constrained to the range of 0–2.5. When no significant initial velocity is present, the default slope is 1.25.
+
+Core JavaScript implementation:
+
+function pagerTap(i){
+ i=Math.round(pagerClamp(i));
+ if(i===pagerGoal&&pagerRAF)return;
+ const x0=pagerPos,delta=i-x0,v0=pagerVelocity;
+ pagerStop();pagerGoal=i;hideModuleMenu();
+ if(pagerReduced.matches||Math.abs(delta)<.0005){pagerFinish(i);return;}
+ const duration=Math.min(330,240+30*Math.max(0,Math.abs(delta)-1)),seconds=duration/1000;
+ // Monotone cubic Hermite trajectory, finite endpoint, zero final velocity.
+ // Preserve forward velocity where possible, but never overshoot or move away from the target.
+ const m=Math.abs(v0)<.035?1.25:motionLimit(v0*seconds/delta,0,2.5);
+ const start=performance.now();pagerMotion(true);
+ function frame(now){const u=motionLimit((now-start)/duration,0,1);
+  if(u>=1){pagerFinish(i);return;}
+  const f=u*(m+u*(3-2*m+u*(m-2)));
+  pagerVelocity=delta*(m+2*(3-2*m)*u+3*(m-2)*u*u)/seconds;
+  pagerDraw(x0+delta*f);pagerRAF=requestAnimationFrame(frame);
+ }
+ pagerRAF=requestAnimationFrame(frame);
+}
+function go(p){if(!pagerPanels.has(p))return;pagerTap(pagerIndex(p));}
+
+06. Interruptible Animation and Direction Changes
+────────────────────────────────────────
+
+Users may select another navigation entry while an animation is still running. The new animation begins at the current fractional position rather than the center of the previously selected page.
+
+When continuing in the same direction, the existing velocity is preserved wherever possible. When reversing direction, velocity opposing the new destination is discarded, and a new trajectory begins from the current position.
+
+Avoid sudden position jumps, forced completion of interrupted animations, overshooting the destination, desynchronization between pages and the slider, and multiple simultaneous selection backgrounds.
+
+07. Slider Dragging
+────────────────────────────────────────
+
+Users can directly drag the selected green slider, allowing the page track to follow their finger continuously.
+
+Reference gesture acquisition conditions:
+  - The gesture begins within the currently selected navigation button.
+  - Horizontal displacement reaches 5 px.
+  - Horizontal displacement is at least 1.05 times the vertical displacement.
+
+If vertical displacement exceeds 10 px and is greater than horizontal displacement, the navigation drag candidate is canceled.
+
+A single drag gesture may cross multiple pages. Upon release, the destination is selected using the current position and velocity projection. A critically damped spring animation then completes the transition. Native click events are suppressed following a completed drag to prevent unintended additional transitions.
+
+08. Content Swiping
+────────────────────────────────────────
+
+Page content supports horizontal swiping for navigation. Content swiping and slider dragging share the same continuous position variable while maintaining separate gesture recognition and acquisition logic.
+
+When the user swipes the page content, the navigation slider follows the page track continuously. Vertical scrolling must not unintentionally trigger horizontal navigation. Inactive pages must not receive unintended pointer interactions during transitions.
+
+09. State and Performance Management
+────────────────────────────────────────
+
+  - Drive animations using requestAnimationFrame.
+  - Update page and slider positions using translate3d.
+  - Cache navigation slot dimensions and coordinates.
+  - Regenerate continuous-curvature outlines only when dimensions change.
+  - Handle dimension changes using ResizeObserver.
+  - Reattach the existing slider element after language changes.
+  - Preserve the current fractional position during interface reconstruction.
+  - Handle gesture cancellation, focus loss, and resizing.
+  - Respect prefers-reduced-motion.
+  - Use theme variables to support light and dark modes.
+  - Manage inactive pages using inert and aria-hidden.
+
+10. Integration and Validation
+────────────────────────────────────────
+
+The implementation depends on actual element measurements, requestAnimationFrame, Pointer Events, ResizeObserver, theme CSS variables, and host rendering callbacks. Functions and variables such as $, tabs, pagerClamp, and pagerSelect are supplied by the host application.
+
+Recommended validation scenarios:
+  - Adjacent and non-adjacent page selection.
+  - Rapid consecutive taps and mid-animation direction changes.
+  - Single-page and multi-page slider dragging.
+  - Horizontal content swiping and slider synchronization.
+  - Vertical scrolling and gesture isolation.
+  - Interaction in the exposed areas around the floating bar.
+  - Full visibility of the final content element when scrolled.
+  - Language changes, layout reconstruction, and window resizing.
+  - Safe-area adaptation with the system navigation bar hidden.
+  - Light and dark themes and reduced-motion settings.
+  - Final alignment of the slider with its target slot.
+
+The original browser test script covered viewport widths of 320, 390, and 480 px and a subset of these interactions. Subsequent refinements have not been independently revalidated against the latest build for this publication. No Android device or third-party integration validation is claimed here.
+
+11. Open-Source Disclosure and Maintenance Policy
+────────────────────────────────────────
+
+This guide publicly shares the core design philosophy and implementation approach behind Boulder's floating sliding navigation bar, including its floating layout, persistent slider, continuous-curvature geometry, unified position state, and interruptible motion.
+
+The underlying design principles are intended to remain stable across future releases. Specific implementation details, dimensions, animation timings, gesture thresholds, and other tuning parameters may change through minor updates as the launcher evolves.
+
+This TXT document is a reference snapshot and is not actively maintained or synchronized with every future release. Its purpose is to share the design approach and core implementation, not to provide an authoritative specification of the latest build.
+
+The included code excerpts are reference implementations, not the complete launcher source code or a standalone component library. Developers are encouraged to adapt the underlying ideas and tune the parameters to their own projects.
+
+The design approach remains the focus; individual parameter values are not fixed commitments.

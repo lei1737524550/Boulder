@@ -1,0 +1,352 @@
+Boulder — Spatial Star Topology
+Design & Implementation Guide
+
+01. DESIGN OBJECTIVES
+
+Boulder Planets presents a multiplayer room as an interactive three-dimensional star system rather than a conventional member list or tree diagram.
+
+The host is the logical center of the room. Guests occupy positions around the host. Actual connections and invitation relationships are visually distinct, and their meaning must remain independent of camera orientation, screen position, or rendering order.
+
+The topology is a view of room state, not a networking engine. It does not establish connections or infer connection success from drawn lines. All actual connection states must originate from the networking layer.
+
+Create Room and Join Room use the same spatial rendering principles, with different initial states and simulation behavior. The public interface uses 3D by default; the former 2D/3D selection controls are no longer part of the intended interface.
+
+02. DATA MODEL AND RELATIONSHIPS
+
+Reference member fields:
+
+  id                 Stable node identifier
+  name / displayName Original name / disambiguated display name
+  host               Whether the member is the host
+  connected          Whether the member is connected
+  inviter            ID of the inviting member; not a network route
+  rtt_ms             Round-trip time to the host, when available
+  connected_since    Connection start time, in Unix seconds
+  pendingHost        Presentation-only placeholder for an unconnected host
+
+Relationship legend:
+
+  Solid arrow: Guest -> Host.
+  Dashed curved arrow: Invitee -> Inviter.
+  Pending connection: Self -> outlined Host (dashed arrow).
+
+A solid connection arrow is drawn only when the guest and host are both connected. An indirect invitation is represented independently of the actual connection. Direct invitations from the host do not require an additional invitation arrow when the relationship is already represented by the host connection.
+
+An invitation from a guest does not turn that guest into a network relay. The invitation graph and the actual star-shaped connection graph remain separate.
+
+In Create Room, the local host initially occupies the center, with no guest edges. In Join Room, the local guest points toward a hollow dashed host placeholder labeled Host. The placeholder is replaced by the actual host when the room state becomes available.
+
+The placeholder is not a real member, must not inflate the member count, and must not be selectable or participate in actual network or simulation state.
+
+The host occupies the spatial origin, but does not have a privileged rendering layer. Nodes are drawn from farthest to nearest, and hit testing prioritizes the nearest visible node.
+
+03. SPATIAL LAYOUT
+
+The layout is generated from stable member IDs and invitation relationships. A visited set prevents duplicate traversal and protects against cyclic invitation data. The host remains at (0, 0, 0).
+
+Reference distribution:
+
+  1 guest: unit orbit at depth zero.
+  2–10 guests: evenly spaced angles with alternating depth ±0.36.
+  More than 10 guests: Fibonacci-sphere distribution, using the
+  golden angle π(3 − √5).
+
+For a larger group of n guests, indexed by i:
+
+  z = 1 − 2(i + 0.5)/n
+  r = sqrt(1 − z²)
+  angle = i × π(3 − sqrt(5)) − π/2
+  x = r × cos(angle)
+  y = r × sin(angle)
+
+When membership changes, surviving nodes retain their current positions as the starting point of the next layout transition. New nodes begin at their target positions. Removed nodes are excluded. The reference transition uses a 230 ms cubic ease-out; reduced-motion mode completes the transition immediately.
+
+Core layout excerpt, adapted to express the 3D-only design:
+
+    function spatialLayout(members, hostId) {
+      const dest = new Map([[hostId, {x:0, y:0, z:0}]]);
+      const all = members.filter(m => m.id !== hostId);
+      const guests = [], seen = new Set(), children = new Map();
+
+      for (const m of all) {
+        const k = m.inviter || hostId;
+        if (!children.has(k)) children.set(k, []);
+        children.get(k).push(m);
+      }
+      function visit(m) {
+        if (seen.has(m.id)) return;
+        seen.add(m.id);
+        guests.push(m);
+        for (const c of children.get(m.id) || []) visit(c);
+      }
+      for (const m of children.get(hostId) || []) visit(m);
+      for (const m of all) visit(m);
+
+      const n = guests.length;
+      guests.forEach((m, i) => {
+        let z = 0, r = 1;
+        let a = -Math.PI/2 + i*2*Math.PI/n;
+        if (n > 10) {
+          z = 1 - 2*(i+.5)/n;
+          r = Math.sqrt(1-z*z);
+          a = i*Math.PI*(3-Math.sqrt(5)) - Math.PI/2;
+        } else if (n > 1) {
+          z = i%2 ? -.36 : .36;
+          r = Math.sqrt(1-z*z);
+        }
+        dest.set(m.id, {x:r*Math.cos(a), y:r*Math.sin(a), z});
+      });
+      return dest;
+    }
+
+04. CAMERA, PERSPECTIVE AND CONTINUOUS ROTATION
+
+Use a unit quaternion to represent camera orientation instead of accumulating Euler angles. Pointer movement produces an incremental rotation in screen space, which is left-multiplied into the current orientation and normalized.
+
+Reference gesture sensitivity: 0.004 radians of half-angle per CSS pixel of displacement (0.008 radians of rotation per pixel).
+
+    function rotateScreen(dx, dy) {
+      const len = Math.hypot(dx,dy);
+      if (!len) return;
+      const half = len*.004, s = Math.sin(half);
+      const d = [Math.cos(half),dy/len*s,-dx/len*s,0];
+      const q = view.q;
+      const out = [
+        d[0]*q[0]-d[1]*q[1]-d[2]*q[2]-d[3]*q[3],
+        d[0]*q[1]+d[1]*q[0]+d[2]*q[3]-d[3]*q[2],
+        d[0]*q[2]-d[1]*q[3]+d[2]*q[0]+d[3]*q[1],
+        d[0]*q[3]+d[1]*q[2]-d[2]*q[1]+d[3]*q[0]
+      ];
+      const norm = Math.hypot(...out);
+      view.q = out.map(v => v/norm);
+    }
+
+    function rotate(p) {
+      const [w,x,y,z] = view.q;
+      const tx = 2*(y*p.z-z*p.y);
+      const ty = 2*(z*p.x-x*p.z);
+      const tz = 2*(x*p.y-y*p.x);
+      return {
+        x:p.x+w*tx+y*tz-z*ty,
+        y:p.y+w*ty+z*tx-x*tz,
+        z:p.z+w*tz+x*ty-y*tx
+      };
+    }
+
+Perspective is calculated from rotated depth z:
+
+  perspective = 3.8 / (3.8 + z)
+
+The same coefficient scales the projected coordinates and the node radius. Nearer nodes appear larger. Reference zoom limits are 0.35×–6×. Pinch zoom should preserve the content beneath the gesture midpoint rather than moving it away from the user's fingers.
+
+Automatic rotation and manual rotation operate on the same quaternion. Automatic rotation pauses during active manual manipulation. On release, it should resume on the next available animation frame, without an artificial waiting period, orientation reset, or visible discontinuity in position. This is the intended interaction behavior; exact velocity continuity is not guaranteed by the reference implementation.
+
+Reference automatic rotation rate: 0.16 rad/s on the primary axis, with an additional pitch component of 0.28 times that rate. This is not a guarantee of an exact 39-second revolution. Clamp each frame's elapsed time to 50 ms to avoid large jumps after interruption.
+
+Automatic rotation is eligible only when:
+
+  - At least two non-placeholder nodes exist in the displayed model.
+  - The relevant multiplayer view is visible or near the active page.
+  - No node modal is open.
+  - The document is visible.
+  - Reduced-motion mode is not enabled.
+
+A solo node, including a local guest accompanied only by a pending host placeholder, must not trigger automatic rotation or manual spatial manipulation. Simulation can enable interaction with a simulated multi-node scene without changing the real room state.
+
+Reference frame update, simplified from the historical implementation:
+
+    const AUTO_SPEED = .16;
+    let autoLast = 0;
+    function updateAutoRotation(now) {
+      if (!autoActive()) {
+        autoLast = 0;
+        return;
+      }
+      const dt = autoLast
+        ? Math.min(50,Math.max(0,now-autoLast))/1000 : 0;
+      autoLast = now;
+      if (!pointers.size) {
+        const a = dt*AUTO_SPEED;
+        rotateScreen(a/.008,a*.28/.008);
+      }
+      requestRender();
+    }
+
+The host application must schedule a render promptly when manual interaction ends. It must preserve the current quaternion and prevent a stale time interval from accumulating during the gesture.
+
+05. RENDERING, LABELS AND RELATIONSHIP ARROWS
+
+The renderer uses Canvas 2D to draw the projected 3D scene. The reference device-pixel-ratio cap is 3. Pixel-art avatars disable interpolation smoothing, use cached image resources and provide a fallback when loading fails. Avatar selection should remain stable for a given member ID.
+
+Edges are clipped to the exterior of nodes. In the reference geometry, the start and end are offset by the respective node radii plus 4 and 5 CSS px. Edges are omitted when nodes are too close to draw a readable arrow. Indirect invitation arcs use a quadratic Bézier curve with a reference bend of min(36, distance × 0.14).
+
+Arrowheads are filled independently of the stroke dash pattern. A dashed arrow must still have a solid, clearly readable arrowhead pointing toward the correct destination.
+
+Reference edge implementation (adapted for readability):
+
+    function edge(a,b,invite,pending=false) {
+      if (!a || !b) return;
+      const dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy);
+      if (d<a.r+b.r+11) return;
+      const ux=dx/d,uy=dy/d;
+      const start={x:a.x+ux*(a.r+4),y:a.y+uy*(a.r+4)};
+      const end={x:b.x-ux*(b.r+5),y:b.y-uy*(b.r+5)};
+      let mid=null;
+      if (invite) {
+        const bend=Math.min(36,d*.14);
+        mid={x:(start.x+end.x)/2-uy*bend,
+             y:(start.y+end.y)/2+ux*bend};
+      }
+      const focus=!sel||sel===a.m.id||sel===b.m.id;
+      ctx.globalAlpha=sel&&!focus?.12:invite?.85:count>14&&!sel?.48:.83;
+      ctx.strokeStyle=ctx.fillStyle=invite||pending?muted:primary;
+      ctx.lineWidth=focus&&sel?2:1.45;
+      ctx.lineCap='round';
+      ctx.setLineDash(invite||pending?[5,4]:[]);
+      ctx.beginPath();
+      ctx.moveTo(start.x,start.y);
+      if (mid) ctx.quadraticCurveTo(mid.x,mid.y,end.x,end.y);
+      else ctx.lineTo(end.x,end.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const angle=Math.atan2(end.y-(mid?.y??start.y),
+                             end.x-(mid?.x??start.x));
+      const size=focus&&sel?8:7;
+      ctx.beginPath();
+      ctx.moveTo(end.x,end.y);
+      ctx.lineTo(end.x-size*Math.cos(angle-.48),
+                 end.y-size*Math.sin(angle-.48));
+      ctx.lineTo(end.x-size*Math.cos(angle+.48),
+                 end.y-size*Math.sin(angle+.48));
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha=1;
+    }
+
+Reference relationship dispatch (source first, destination second):
+
+    for (const p of projected) {
+      if (p.m.id!==hostId && p.m.connected && host?.m.connected)
+        edge(p,host,false);                  // Guest -> Host
+    }
+    if (host?.m.pendingHost) {
+      for (const p of projected)
+        if (isSelf(p.m)) edge(p,host,false,true); // Self -> Pending host
+    }
+    for (const p of projected) {
+      if (p.m.inviter && p.m.inviter!==hostId && p.m.inviter!==p.m.id)
+        edge(p,map.get(p.m.inviter),true);    // Invitee -> Inviter
+    }
+
+Labels prioritize the selected node and its related nodes, followed by depth. Try placing each label below, above, right, and left of its node, checking for collisions against other labels and nodes. Omit low-priority labels when necessary rather than allowing unreadable overlap. Preserve the selected and pending-host labels where practical.
+
+Only genuine telemetry is presented as live RTT or elapsed connection time. Display an em dash when data is unavailable. Simulated members must not fabricate genuine telemetry. The reference RTT color thresholds are 80 and 180 ms; these are presentation choices, not guarantees of network quality.
+
+06. TOUCH INTERACTION AND PAGE GESTURE ARBITRATION
+
+The hand control is an explicit gesture-mode switch and is off by default.
+
+  Off: the canvas allows normal page navigation and scrolling.
+  On: the topology acquires spatial gestures, including rotation and
+      supported zoom or pan operations. The control is highlighted.
+
+A single real node with no additional simulated nodes must not acquire rotation or drag gestures. A pending host placeholder does not qualify as an additional interactive member. Disable the hand control and clear its enabled state when the displayed model no longer has enough non-placeholder nodes.
+
+A tap on an actual node remains available even when spatial gestures are disabled. The reference tap movement tolerance is 5 CSS px, with a hit radius of the drawn node radius plus 9 CSS px. Prioritize the nearest visible node if hit regions overlap. The pending host is never selectable.
+
+Use pointer tracking and cancellation handling to prevent topology manipulation from fighting the surrounding pager. When topology gesture mode is turned off, return gesture ownership to the page immediately. Pinch zoom and mouse-wheel zoom are restricted to the enabled spatial interaction mode in the reference design.
+
+07. NODE DETAILS AND ROOM PRESENTATION
+
+Tapping a selectable node opens a separate modal dialog instead of inserting an inline information card.
+
+The dialog is centered on screen and uses a translucent backdrop. Opening or closing it must not change the page layout, canvas position or scroll offset. Support an explicit close action, backdrop dismissal and the platform's cancel behavior. The reference exit animation is 180 ms.
+
+Display available member information:
+
+  - Name and role (Host or Guest)
+  - Connection status
+  - Inviter
+  - Invited members
+  - RTT to the host, if available
+  - Elapsed connection time, if available
+
+Keep the visual member count aligned with the topology. Indicate simulation mode alongside the count, rather than presenting simulated membership as actual network membership. Provide a help dialog explaining connection arrows, invitation arrows, the pending host and the hand control. The public UI should not expose the former 2D/3D mode-switching toolbar.
+
+08. SIMULATION MODE
+
+The simulator is a presentation-layer tool for exploring layouts and invitation relationships. It must not generate real credentials, establish connections, or mutate the live room model.
+
+Create Room:
+  +   Add a simulated guest invited by the local host.
+  ++  Add a guest invited by the last simulated guest.
+  −   Remove the last added simulated node.
+  −−  Clear all simulated nodes and restore the original topology.
+
+Join Room:
+  +   First create a simulated host; subsequent presses add guests
+      invited by that simulated host.
+  ++  Add a guest invited by the local guest, after a simulated host
+      has been created.
+  −   Remove the last added simulated node.
+  −−  Clear all simulated nodes and restore the original topology,
+      including the pending host when appropriate.
+
+The reference standalone HTML limits simulated nodes to 30. This is a simulator setting, not a claim about the real networking capacity. Simulated IDs must be distinct from real member IDs. Removing the last simulated host restores the pending state in Join Room when there is no actual host.
+
+Keep simulation controls visually stable when the canvas changes height. Before modifying the model, capture the button group's bottom viewport coordinate and the container's scroll offset. After updating the layout, compensate for the resulting change in that coordinate. Stop prior inertial scrolling when supported by the host. Native scroll boundaries may prevent perfect anchoring.
+
+Reference anchoring implementation:
+
+    function simActionBottomAnchored(op,bar) {
+      const panel=bar?.closest('.pager-page');
+      if (!panel||!bar.isConnected) return simAction(op);
+      bodyStopScroll();
+      const previousAnchor=panel.style.overflowAnchor;
+      panel.style.overflowAnchor='none';
+      const bottom=bar.getBoundingClientRect().bottom;
+      const before=panel.scrollTop;
+      try {
+        const changed=simAction(op);
+        if (changed&&bar.isConnected) {
+          const delta=bar.getBoundingClientRect().bottom-bottom;
+          if (Math.abs(delta)>.01) panel.scrollTop=before+delta;
+        }
+        return changed;
+      } finally {
+        panel.style.overflowAnchor=previousAnchor;
+      }
+    }
+
+For a standalone document, use its scrolling element instead of a pager container, and supply appropriate scroll-cancellation behavior.
+
+09. INTEGRATION AND VALIDATION
+
+The host application provides member data, room state, theme colors, avatar resources, localized labels, modal dialogs, gesture management and render scheduling. Code excerpts are illustrative and depend on these services; they are not a complete standalone library.
+
+Recommended validation cases:
+
+  - Solo host; solo guest with a pending host; pending-to-connected state.
+  - Correct arrow direction for real connections and indirect invitations.
+  - Small groups and larger spherical layouts, including member removal.
+  - Depth ordering and overlapping-node hit detection, without forcing
+    the host to the front.
+  - Hand control defaults, solo-state disabling, and page gesture ownership.
+  - Automatic rotation resuming immediately after manual manipulation.
+  - Pinch anchoring, label collisions and modal dismissal.
+  - No layout or scroll displacement when opening node details.
+  - Different simulation semantics for Create Room and Join Room.
+  - Simulation control anchoring and isolation from actual networking.
+  - Theme and language switching, viewport resizing and reduced motion.
+
+10. PUBLICATION AND MAINTENANCE NOTE
+
+This guide shares the core design and implementation ideas behind Boulder Planets: spatial star layout, separation of connection and invitation relationships, quaternion-based orientation, gesture arbitration, modal node details and isolated simulation.
+
+These fundamental design principles are intended to remain stable. Minor updates may change numerical parameters, timings, thresholds, visual styling or implementation details without changing the underlying approach.
+
+This TXT is provided as a design reference and is not actively maintained. It is not intended to track every launcher update or reproduce the latest source code line for line. The original reference is the Nav Slide V1 frontend test snapshot associated with Boulder Launcher V2.4.0, supplemented with subsequent design decisions and the reconstructed Create Room / Join Room HTML demonstrations dated December 14, 2026. Some excerpts are adapted for clarity. The latest Android build has not been independently re-extracted or tested for this publication.
+
+This guide contains no remote credentials, transport implementation, NAT traversal implementation, session state machine or real user data. It is not the complete launcher source or a standalone runtime library.
+
+The historical source notes that the quaternion view and perspective projection were informed by a reference named 星云基.html. Its provenance, license and attribution obligations must be verified before redistributing any third-party implementation. No Terraria artwork or third-party assets are included or relicensed by this document.

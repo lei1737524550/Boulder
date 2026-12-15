@@ -1,0 +1,825 @@
+Boulder — Gesture Arbitration & Swipe Engine
+Design & Implementation Guide
+
+Reference baseline: the Nav Slide V1 frontend test snapshot associated with Boulder Launcher V2.4.0, supplemented by subsequent design decisions. The V2.4.0 patch itself changed only the Android versionName. All numerical values below are reference parameters, not a guarantee of the latest release's configuration.
+
+
+▍01. Core Design Philosophy
+
+Conventional page navigation often compares horizontal and vertical displacement to infer user intent. This can make diagonal swipes unreliable, turn button-heavy areas into gesture dead zones, create conflicts with local controls, and delay responses.
+
+Boulder uses a staged gesture arbitration mechanism:
+
+Event ownership → Intent recognition → Axis locking → Direct tracking → Velocity estimation → Destination prediction → Animated settling
+
+The system follows these principles:
+
+• Determine who owns a gesture before deciding its direction.
+• Ordinary interactive controls should not become page-swipe dead zones.
+• Accommodate intentional diagonal swipes.
+• Once an axis is locked, do not switch axes during the same gesture.
+• Share one continuous position variable between the page track and navigation slider.
+• Infer the destination from both displacement and release velocity.
+• Allow ongoing animations to be interrupted and subsequent gestures to begin from the actual current position.
+
+The goal is not to force users to perform perfectly horizontal or vertical gestures, but to accommodate natural finger movement while maintaining reliable interaction.
+
+
+▍02. Event Ownership and Priority
+
+The global swipe engine does not unconditionally intercept every touch event.
+
+The following controls retain priority over global page swiping:
+
+• Text input fields and textareas.
+• Select controls.
+• Editable content.
+• Value sliders.
+• Modal dialogs.
+• Local credential interaction areas.
+• The spatial topology when its hand-controlled drag mode is enabled.
+• Components explicitly marked as excluding global page swipes.
+
+Ordinary buttons, links, checkboxes, radio buttons, and their labels are not categorically excluded. Excluding all interactive elements would create extensive swipe dead zones on control-heavy pages and break interaction continuity.
+
+The spatial topology dynamically allocates gesture ownership:
+
+• Hand mode disabled: page swipes may originate in the topology area.
+• Hand mode enabled: the topology takes priority for rotation, dragging, and zooming.
+• Fewer than two real nodes, including a solo user with a pending-host placeholder: topology dragging is disabled to avoid unnecessary gesture conflicts.
+
+Global content swiping can be disabled through developer settings without disabling the independent bottom navigation slider gestures.
+
+Reference implementation:
+
+    const bodyBlocked=[
+      'textarea',
+      'select',
+      'input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset])',
+      '[contenteditable]:not([contenteditable=false])',
+      '[role=slider]',
+      '#topology-stage.drag-enabled',
+      '#graph-selection',
+      'canvas:not(#room-topology)',
+      '[data-no-page-swipe]',
+      'dialog',
+      '.module-action-menu'
+    ].join(',');
+
+    const bodyProfile={
+      threshold:3,
+      ratio:1/Math.sqrt(3),
+      fling:.10,
+      minFlick:3,
+      distance:.24,
+      lead:.24
+    };
+
+    function bodySwipeAllowed(){
+      return developerSwipe()
+        && !document.body.classList.contains('graph-expanded')
+        && !document.querySelector('dialog[open]');
+    }
+
+    function syncBodySwipe(){
+      pagerWindow.classList.toggle('body-swipe-enabled',developerSwipe());
+    }
+
+    function bodyReserved(el){
+      if(el.closest(bodyBlocked))return true;
+      const label=el.closest('label');
+      return !!(label?.control?.matches(bodyBlocked));
+    }
+
+The content swipe engine accepts single-finger touch gestures only. When a second finger enters, the active candidate is canceled; multi-touch must not be mistaken for page navigation.
+
+On Android WebView, a passive capture-phase touchstart listener records the initial state. The first cancelable touchmove is handled by a non-passive listener, which attempts to acquire ownership using preventDefault before WebView commits a diagonal gesture to native vertical scrolling.
+
+Ownership acquisition and axis recognition are separate stages. The engine may claim the stream before the displacement threshold for an axis has been reached. If the browser has already taken over a noncancelable touch stream and the engine has not claimed it, the candidate is abandoned rather than forcibly reclaimed.
+
+
+▍03. Progressive Angular Intent Recognition
+
+Instead of a fixed 45-degree horizontal/vertical split, Boulder uses three angular regions and a progressively increasing displacement threshold.
+
+Definitions:
+
+    dx = horizontal displacement
+    dy = vertical displacement
+    θ = atan2(|dy|, |dx|) × 180 / π
+
+A total displacement of at least 3 CSS px is required before an axis can be recognized.
+
+Reference angular regions:
+
+0° ≤ θ ≤ 30°
+
+• Low-threshold horizontal region.
+• Horizontal displacement of at least 3 CSS px locks the gesture to horizontal navigation.
+
+30° < θ ≤ 60°
+
+• Progressive horizontal region.
+• The horizontal threshold increases linearly from 3 to 6 CSS px as the angle increases.
+• Intentional diagonal gestures can still navigate between pages.
+
+60° < θ ≤ 90°
+
+• Vertical scrolling region.
+• Vertical displacement of at least 5 CSS px locks the gesture to vertical scrolling.
+
+If the relevant threshold has not been reached, continue sampling without committing to an axis.
+
+Core implementation:
+
+    function bodyIntent(dx,dy){
+      const x=Math.abs(dx);
+      const y=Math.abs(dy);
+      const angle=Math.atan2(y,x)*180/Math.PI;
+
+      if(Math.hypot(x,y)<3)
+        return '';
+
+      if(angle>60)
+        return y>=5?'vertical':'';
+
+      const slop=3+3*Math.max(0,(angle-30)/30);
+
+      return x>=slop?'horizontal':'';
+    }
+
+The wider horizontal region intentionally makes diagonal page swipes more permissive while preserving a dedicated vertical region. This is a product-specific interaction choice, not a universal optimum for every application.
+
+Once an axis is locked, subsequent minor deviations do not switch the gesture between scrolling and navigation. Although the content profile also contains threshold and ratio fields, bodyIntent determines the actual content axis; those fields do not impose an additional simultaneous angle threshold.
+
+
+▍04. Continuous Position and Direct Tracking
+
+The page track and floating navigation bar share a continuous position variable p.
+
+    p = 0: Remote Multiplayer
+    p = 1: Backpack
+    p = 2: Wiki
+    p = 3: Settings
+
+Integer values represent complete page positions, and fractional values represent intermediate transitions.
+
+Horizontal content swipes map finger displacement directly to the page position:
+
+    p = clamp(p_start − dx / W, 0, N − 1)
+
+Where:
+
+• p_start is the actual page position at the beginning of the gesture.
+• dx is the horizontal finger displacement.
+• W is the content width measured at gesture start.
+• N is the number of pages.
+
+A leftward swipe increases the page index; a rightward swipe decreases it.
+
+Illustrative wrapper around the host rendering function:
+
+    function updateSwipe(g,touch){
+      const dx=touch.clientX-g.x;
+      pagerDraw(g.startPos-dx/g.width);
+    }
+
+Page track translation:
+
+    translate3d(-100 × p %, 0, 0)
+
+The navigation slider uses linear interpolation between adjacent navigation slot centers, driven by exactly the same p. The host clamps p within the valid page range.
+
+Content swiping and navigation slider dragging do not maintain independent position states or use asynchronous animations to catch up with one another. Both visual components are updated from the same continuous state, keeping their movement synchronized regardless of the input method.
+
+
+▍05. Timestamp-Based Velocity Estimation
+
+Estimating velocity from only the last two input events can be sensitive to sampling frequency, finger jitter, and operating system scheduling.
+
+Boulder records recent timestamped position samples and estimates velocity using weighted linear regression.
+
+Reference parameters:
+
+• Sampling window: 150 ms.
+• Maximum sample count: 64.
+• Minimum valid observation span: 8 ms.
+• Significant sample-to-sample movement threshold: 0.35 CSS px.
+• Stationary detection interval: 85 ms.
+• Estimated velocity limit: ±5 CSS px/ms.
+
+Recent samples receive greater weight, making the estimate more responsive to movement near release. Coalesced events are included where supported by the input event type. Out-of-order timestamps are discarded; repeated timestamps retain the most recent position.
+
+Core sampling implementation:
+
+    const motionLimit=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
+
+    function motionRecord(g,e){
+      const batch=
+        typeof e.getCoalescedEvents==='function'
+          ?e.getCoalescedEvents()
+          :[];
+
+      for(const p of [...batch,e]){
+        const t=Number.isFinite(p.timeStamp)
+          ?p.timeStamp
+          :performance.now();
+        const x=p.clientX;
+
+        if(!Number.isFinite(x))continue;
+
+        const last=g.samples[g.samples.length-1];
+
+        if(last&&t<last.t)continue;
+
+        if(last&&t===last.t){
+          last.x=x;
+          continue;
+        }
+
+        g.samples.push({x,t});
+
+        while(
+          g.samples.length>1
+          &&t-g.samples[0].t>150
+        ){
+          g.samples.shift();
+        }
+
+        if(g.samples.length>64)
+          g.samples.shift();
+      }
+    }
+
+Weighted velocity estimation:
+
+    function motionVelocity(samples){
+      if(samples.length<2)return 0;
+
+      const end=samples[samples.length-1];
+      const t=end.t;
+      let lastMotion=-Infinity;
+
+      for(let i=samples.length-1;i>0;i--){
+        if(Math.abs(samples[i].x-samples[i-1].x)>.35){
+          lastMotion=samples[i].t;
+          break;
+        }
+      }
+
+      if(t-lastMotion>85)return 0;
+
+      let sw=0,st=0,sx=0,stt=0,stx=0;
+
+      for(const a of samples){
+        const dt=a.t-t;
+        const w=1+2*Math.max(0,1+dt/150);
+
+        sw+=w;
+        st+=w*dt;
+        sx+=w*a.x;
+        stt+=w*dt*dt;
+        stx+=w*dt*a.x;
+      }
+
+      const den=sw*stt-st*st;
+
+      return end.t-samples[0].t>=8&&den>1e-5
+        ?motionLimit((sw*stx-st*sx)/den,-5,5)
+        :0;
+    }
+
+If a user drags rapidly, pauses, and then releases, the engine should not reuse the high velocity from before the pause. The estimated velocity reflects recent movement rather than the maximum speed achieved during the gesture. Stationary detection is a sampling heuristic and should be tuned on the target device.
+
+
+▍06. Combined Displacement and Velocity Prediction
+
+The destination is selected using both the actual displacement and the estimated release velocity.
+
+Content swipe reference parameters:
+
+• Distance threshold: 24% of the page width.
+• Flick velocity threshold: 0.10 CSS px/ms.
+• Minimum flick displacement: 3 CSS px.
+• Velocity projection time: 0.24 s.
+• Maximum velocity projection: ±0.8 pages.
+• Release target: at most one page in either direction relative to the nearest page at gesture start.
+
+Navigation slider reference parameters:
+
+• Baseline snapping strategy: nearest navigation slot.
+• Flick velocity threshold: 0.30 CSS px/ms.
+• Minimum flick displacement: 5 CSS px.
+• Velocity projection time: 0.14 s.
+• Maximum velocity projection: ±0.18 pages.
+• Multi-page dragging and release are supported.
+
+    const navMotionProfile={
+      threshold:5,ratio:1.05,fling:.30,
+      minFlick:5,distance:.5,lead:.14
+    };
+
+Content swipes prioritize responsive single-page navigation. Navigation slider gestures prioritize direct destination selection and permit multi-page movement. Both share the continuous position and velocity model, but use different destination prediction policies. The slider's multi-page branch snaps to the nearest projected index rather than applying the ordinary distance threshold formula.
+
+Core implementation:
+
+    function motionDestination(
+      start,p,vPx,unit,profile,dir,
+      travel,allowMulti=false
+    ){
+      const anchor=Math.round(pagerClamp(start));
+      const v=dir*vPx;
+      const delta=p-anchor;
+
+      let dest=anchor+Math.sign(delta)*
+        Math.floor(Math.abs(delta)+1-profile.distance+1e-9);
+
+      if(allowMulti){
+        const projected=
+          Math.abs(v)>=profile.fling
+          &&travel>=profile.minFlick
+          &&unit>0
+            ?motionLimit(v*1000/unit*profile.lead,-.18,.18)
+            :0;
+
+        return Math.round(pagerClamp(p+projected));
+      }
+
+      if(
+        Math.abs(v)>=profile.fling
+        &&travel>=profile.minFlick
+        &&unit>0
+      ){
+        const sign=Math.sign(v);
+        const projected=p+motionLimit(
+          v*1000/unit*profile.lead,-.8,.8
+        );
+        const directional=sign>0
+          ?Math.floor(p+1e-6)+1
+          :Math.ceil(p-1e-6)-1;
+
+        dest=sign>0
+          ?Math.max(Math.round(projected),directional)
+          :Math.min(Math.round(projected),directional);
+      }
+
+      dest=motionLimit(dest,anchor-1,anchor+1);
+      return Math.round(pagerClamp(dest));
+    }
+
+A short, deliberate flick can advance a page even before the normal displacement threshold is reached. Slow dragging is resolved primarily from the actual position. The host supplies the proper direction sign and pixel-to-page conversion unit for each input surface.
+
+
+▍07. Critically Damped Settling Animation
+
+After dragging, the page track and navigation slider settle using an analytical critically damped spring.
+
+The animation begins at the actual release position and velocity instead of restarting from a predefined page center or a fixed-duration trajectory.
+
+Definitions:
+
+    x₀ = initial position
+    v₀ = initial velocity
+    target = destination position
+    ω = spring natural angular frequency
+    t = elapsed time
+
+    d = x₀ − target
+    k = v₀ + ωd
+    z = e^(−ωt)
+
+Position:
+
+    x(t) = target + (d + kt)z
+
+Velocity:
+
+    v(t) = (v₀ − ωkt)z
+
+Reference parameters:
+
+• Spring frequency: 19 s⁻¹.
+• Initial velocity limit: ±12 pages/s.
+• Settling position tolerance: 0.0015 pages.
+• Settling velocity tolerance: 0.035 pages/s.
+• Settling time limit: approximately 850 ms, evaluated on animation frames.
+
+Core implementation:
+
+    function motionSpring(x0,v0,target,t,omega=19){
+      const d=x0-target;
+      const k=v0+omega*d;
+      const z=Math.exp(-omega*t);
+
+      return {
+        x:target+(d+k*t)*z,
+        v:(v0-omega*k*t)*z
+      };
+    }
+
+Animation driver:
+
+    function pagerAnimate(i,velocity=pagerVelocity){
+      i=Math.round(pagerClamp(i));
+      pagerStop();
+      pagerGoal=i;
+      hideModuleMenu();
+
+      if(
+        pagerReduced.matches
+        ||(
+          Math.abs(pagerPos-i)<.0005
+          &&Math.abs(velocity)<.035
+        )
+      ){
+        pagerFinish(i);
+        return;
+      }
+
+      pagerMotion(true);
+      const x0=pagerPos;
+      const v0=motionLimit(velocity,-12,12);
+      const start=performance.now();
+      pagerVelocity=v0;
+
+      function frame(now){
+        const t=Math.max(0,(now-start)/1000);
+        const a=motionSpring(x0,v0,i,t);
+        pagerVelocity=a.v;
+        pagerDraw(a.x);
+
+        if(
+          (Math.abs(a.x-i)<.0015&&Math.abs(a.v)<.035)
+          ||t>.85
+        ){
+          pagerFinish(i);
+        }else{
+          pagerRAF=requestAnimationFrame(frame);
+        }
+      }
+
+      pagerRAF=requestAnimationFrame(frame);
+    }
+
+The motion is calculated from actual elapsed time rather than a fixed number of frames. Consequently, 60 Hz, 90 Hz, and 120 Hz displays sample the same theoretical trajectory at different intervals.
+
+Critical damping eliminates sustained oscillations, but certain initial velocities can still cause a brief crossing of the destination. The page-range clamp limits the visible position to valid pages, and final snapping resolves the exact destination; the clamp is not a guarantee against crossing an interior destination.
+
+Navigation taps use monotonic cubic Hermite interpolation, as described in the Floating Sliding Navigation Bar guide. Drag release uses the critically damped spring. The two trajectories serve different interaction intents: explicit destination selection and natural gesture release.
+
+
+▍08. Vertical Scrolling and Inertial Decay
+
+Because the global engine attempts to acquire touch ownership before native WebView scroll arbitration, it also needs a corresponding vertical scrolling mechanism for the streams it has claimed.
+
+Vertical scrolling maps displacement directly:
+
+    scrollTop = scrollStart − dy
+
+At release, the same recent-sample regression estimates vertical velocity. Inertial scrolling uses exponential decay:
+
+    v(t) = v₀ × e^(−t/τ)
+    s(t) = v₀ × τ × (1 − e^(−t/τ))
+
+Reference parameters:
+
+• Minimum velocity to start inertia: 60 CSS px/s.
+• Exponential decay time constant: 0.19 s.
+• Maximum inertial duration: 0.9 s, evaluated on animation frames.
+• Stop velocity: 15 CSS px/s.
+
+Core implementation:
+
+    function bodySample(g,t,stamp){
+      motionRecord(g,{clientX:t.clientX,timeStamp:stamp});
+      motionRecord(g.verticalSamples,{clientX:t.clientY,timeStamp:stamp});
+    }
+
+    function bodyVertical(g,t){
+      if(g.panel){
+        g.panel.scrollTop=g.scrollStart-(t.clientY-g.y);
+      }
+    }
+
+    function bodyFlingScroll(g){
+      const el=g.panel;
+      if(!el)return;
+
+      const v=-motionVelocity(g.verticalSamples.samples)*1000;
+      if(Math.abs(v)<60)return;
+
+      const from=el.scrollTop;
+      const begin=performance.now();
+      const tau=.19;
+
+      function frame(now){
+        const t=(now-begin)/1000;
+        const next=from+v*tau*(1-Math.exp(-t/tau));
+        el.scrollTop=next;
+
+        if(
+          t<.9
+          &&Math.abs(v*Math.exp(-t/tau))>15
+          &&Math.abs(el.scrollTop-next)<1.1
+        ){
+          bodyScrollRAF=requestAnimationFrame(frame);
+        }else{
+          bodyScrollRAF=0;
+        }
+      }
+
+      bodyScrollRAF=requestAnimationFrame(frame);
+    }
+
+Inertia stops when a scroll boundary is reached, velocity falls below the threshold, the time limit is reached, or a new touch interrupts it.
+
+Custom vertical scrolling is not intended to replace every native scrolling mechanism. It maintains consistency for touch streams owned by global arbitration. Native and reserved interactions still require independent handling.
+
+
+▍09. Tap Protection and Accidental Activation Prevention
+
+An ordinary button can be tapped or serve as the starting area for a content swipe.
+
+The engine records the initial touch location and potential tap target, then uses subsequent movement to determine the intended interaction.
+
+A tap may be completed if no axis was locked, displacement remains within the tap tolerance, the release still hits the same valid control, and the gesture did not interrupt an existing page animation.
+
+Once a horizontal or vertical axis is locked, subsequent pointer-generated clicks from the gesture are suppressed.
+
+Reference parameters:
+
+• Maximum tap displacement: 5 CSS px.
+• Post-gesture click suppression window: 500 ms.
+
+Core implementation:
+
+    const bodyTapSelector=[
+      'button','a[href]',
+      'input[type=checkbox]','input[type=radio]',
+      'input[type=button]','input[type=submit]',
+      'input[type=reset]','label','summary'
+    ].join(',');
+
+    function bodyTapTarget(el){
+      const t=el.closest(bodyTapSelector);
+      return t
+        &&!t.matches(':disabled,[aria-disabled=true]')
+        &&!t.closest('[inert]')
+          ?t
+          :null;
+    }
+
+    function bodySuppressClick(){
+      bodyIgnoreClick=true;
+      bodyClickUntil=performance.now()+500;
+      document.querySelectorAll('[data-boulder-pressed]')
+        .forEach(el=>el.removeAttribute('data-boulder-pressed'));
+    }
+
+Click interception:
+
+    window.addEventListener('click',e=>{
+      if(
+        bodyIgnoreClick
+        &&e.detail!==0
+        &&performance.now()<bodyClickUntil
+      ){
+        bodyIgnoreClick=false;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    },true);
+
+The suppression mechanism targets pointer-generated clicks after a gesture. It excludes clicks with detail equal to zero, which normally include keyboard and programmatic activation. This is a practical browser heuristic rather than a comprehensive accessibility guarantee.
+
+The engine also clears pressed-state visual markers from canceled interactions to avoid leaving buttons visually stuck after a swipe.
+
+
+▍10. Gesture Lifecycle and State Recovery
+
+A content gesture passes through the following conceptual stages:
+
+IDLE
+No active gesture.
+
+CANDIDATE
+Record the touch origin, potential tap target, page position, and scroll position.
+
+CLAIMED
+Acquire the cancelable touch stream and wait for axis recognition.
+
+HORIZONTAL / VERTICAL
+Lock the gesture to page navigation or vertical scrolling.
+
+RELEASE
+Estimate release velocity and select a destination or inertial scrolling trajectory.
+
+SETTLING
+Complete page settling or inertial scrolling.
+
+IDLE
+Return to the idle state.
+
+These are conceptual lifecycle stages, not mandatory enum names in the host implementation.
+
+Special cases requiring cancellation or recovery include touch cancellation, multi-touch entry, window focus loss, orientation or dimension changes, disabling global swipes, local controls acquiring priority, and new interactions interrupting existing animations.
+
+Core cleanup implementation:
+
+    let bodyGesture=null,bodyIgnoreClick=false;
+    let bodyClickUntil=0,bodyScrollRAF=0;
+
+    function releaseBodyGesture(){
+      const g=bodyGesture;
+      bodyGesture=null;
+      return g;
+    }
+
+    function bodyStopScroll(){
+      if(bodyScrollRAF)cancelAnimationFrame(bodyScrollRAF);
+      bodyScrollRAF=0;
+    }
+
+    function cancelBodyGesture(){
+      const g=releaseBodyGesture();
+      bodyStopScroll();
+
+      if(g?.dragging){
+        bodySuppressClick();
+        pagerAnimate(g.goal,0);
+      }else if(g?.interrupted){
+        pagerAnimate(g.goal,g.savedVelocity);
+      }
+    }
+
+The engine must not leave the page indefinitely between two valid destinations after an interruption. A new operation starts from the current actual position, without waiting for the previous animation to complete. Reduced-motion settings allow immediate page settling.
+
+Reference event integration (host-dependent):
+
+    function bodyTouch(e,g){
+      return Array.from(e.changedTouches)
+        .find(t=>t.identifier===g.id);
+    }
+
+    window.addEventListener('touchstart',e=>{
+      bodyStopScroll();
+      if(e.touches.length!==1){
+        if(bodyGesture)cancelBodyGesture();
+        return;
+      }
+      bodyIgnoreClick=false;
+      if(!bodySwipeAllowed()||navGesture||bodyGesture
+        ||!(e.target instanceof Element)
+        ||!pagerWindow.contains(e.target)
+        ||bodyReserved(e.target))return;
+
+      const t=e.changedTouches[0];
+      const width=pagerWindow.getBoundingClientRect().width;
+      if(width<1)return;
+      const interrupted=!!pagerRAF,savedVelocity=pagerVelocity;
+      pagerStop();pagerVelocity=0;
+      const panel=e.target.closest('.pager-page')
+        ||pagerPanels.get(tabs[Math.round(pagerPos)][0]);
+      bodyGesture={
+        id:t.identifier,x:t.clientX,y:t.clientY,width,
+        startPos:pagerPos,goal:pagerGoal,profile:bodyProfile,
+        dragging:false,tap:bodyTapTarget(e.target),travel:0,
+        samples:[],verticalSamples:{samples:[]},
+        interrupted,savedVelocity,panel,
+        scrollStart:panel?.scrollTop||0,axis:'',claimed:false
+      };
+      bodySample(bodyGesture,t,e.timeStamp);
+    },{capture:true,passive:true});
+
+    window.addEventListener('touchmove',e=>{
+      const g=bodyGesture;
+      if(!g)return;
+      if(e.touches.length!==1){cancelBodyGesture();return;}
+      const t=bodyTouch(e,g);if(!t)return;
+      if(!e.cancelable&&!g.claimed){cancelBodyGesture();return;}
+      if(e.cancelable)e.preventDefault();
+      g.claimed=true;
+      bodySample(g,t,e.timeStamp);
+      const dx=t.clientX-g.x,dy=t.clientY-g.y;
+      g.travel=Math.max(g.travel,Math.hypot(dx,dy));
+      if(!g.axis){
+        g.axis=bodyIntent(dx,dy);
+        if(!g.axis)return;
+        if(!bodySwipeAllowed()||navGesture){cancelBodyGesture();return;}
+        bodySuppressClick();hideModuleMenu();
+        if(g.axis==='horizontal'){
+          g.dragging=true;pagerMotion(true);
+        }else if(g.interrupted){
+          pagerAnimate(g.goal,g.savedVelocity);g.interrupted=false;
+        }
+      }
+      if(g.dragging)pagerDraw(g.startPos-dx/g.width);
+      else bodyVertical(g,t);
+      e.stopPropagation();
+    },{capture:true,passive:false});
+
+    window.addEventListener('touchend',e=>{
+      const g=bodyGesture;if(!g)return;
+      const t=bodyTouch(e,g);if(!t)return;
+      bodySample(g,t,e.timeStamp);
+      const dx=t.clientX-g.x,dy=t.clientY-g.y;
+      if(g.dragging){
+        pagerDraw(g.startPos-dx/g.width);
+        const v=motionVelocity(g.samples);
+        const dest=motionDestination(
+          g.startPos,pagerPos,v,g.width,g.profile,-1,Math.abs(dx)
+        );
+        bodySuppressClick();releaseBodyGesture();
+        pagerAnimate(dest,-v*1000/g.width);
+        if(e.cancelable)e.preventDefault();
+        e.stopPropagation();return;
+      }
+      releaseBodyGesture();
+      if(g.interrupted)pagerAnimate(g.goal,g.savedVelocity);
+      if(g.axis==='vertical'){
+        bodyVertical(g,t);bodyFlingScroll(g);bodySuppressClick();
+        if(e.cancelable)e.preventDefault();return;
+      }
+      const tap=g.tap,hit=document.elementFromPoint(t.clientX,t.clientY);
+      if(tap&&tap.isConnected&&!g.interrupted){
+        bodyIgnoreClick=true;bodyClickUntil=performance.now()+500;
+        if(Math.max(g.travel,Math.hypot(dx,dy))<=5
+          &&hit&&tap.contains(hit)
+          &&!tap.matches(':disabled,[aria-disabled=true]')
+          &&!tap.closest('[inert]'))tap.click();
+      }else if(g.travel>5)bodySuppressClick();
+    },{capture:true,passive:false});
+
+    window.addEventListener('touchcancel',e=>{
+      if(bodyGesture&&bodyTouch(e,bodyGesture))cancelBodyGesture();
+    },true);
+    window.addEventListener('pointerdown',e=>{
+      if(e.isPrimary&&!bodyGesture)bodyIgnoreClick=false;
+    },true);
+    window.addEventListener('blur',cancelBodyGesture);
+    window.addEventListener('resize',cancelBodyGesture);
+
+The event excerpts retain the baseline integration strategy. When porting, explicitly verify cancellation when settings or local ownership change mid-gesture, native click behavior, multi-touch handling, and listener disposal. The conceptual lifecycle describes the intended behavior; it does not imply that every host-specific recovery path is implemented by these excerpts alone.
+
+
+▍11. Integration and Acceptance Criteria
+
+The gesture engine depends on the host providing:
+
+• Page container and track.
+• Continuous page position and valid index bounds.
+• Navigation slider synchronization.
+• Page scroll containers.
+• Animation scheduling and cancellation.
+• Local control state and ownership flags.
+• Modal dialog state.
+• Developer settings.
+• Accessibility state management.
+
+When porting, adapt event listeners, touch-action, and scrolling behavior to the actual browser or WebView. Remove global listeners and cancel pending animations on component disposal.
+
+Recommended acceptance scenarios:
+
+• Swipes at 0°, 30°, 45°, 60°, and 90°.
+• Gestures near the angular and displacement boundaries.
+• Slow long-distance drags and fast short-distance flicks.
+• Pausing before release.
+• Rapid direction changes during an animation.
+• First and last page boundaries.
+• Starting swipes from ordinary button areas.
+• Text editing and long-press interactions.
+• Single-finger to multi-finger transitions.
+• Local credential controls.
+• Spatial topology with hand mode enabled and disabled.
+• Content swiping over a solo-node topology.
+• Opening and closing modal dialogs.
+• Vertical inertial scrolling and nested scroll containers.
+• Operating system edge gestures.
+• Disabling global page swiping.
+• Animation consistency across refresh rates.
+• Accessibility and reduced-motion behavior.
+
+These are recommended tests, not a claim of completed validation on a standalone port or the latest Android release.
+
+
+▍12. Public Release and Maintenance Notice
+
+This guide shares the core design philosophy, angular recognition algorithm, continuous position model, velocity estimation, destination prediction, and animation mechanisms of Boulder Launcher's gesture arbitration and swipe engine.
+
+The following principles are intended to remain stable:
+
+• Event-ownership-based gesture arbitration.
+• Progressive angular and displacement recognition.
+• Axis locking for the duration of a gesture.
+• A unified continuous state for the page track and navigation slider.
+• Timestamp-based velocity estimation.
+• Combined displacement and velocity prediction.
+• Interruptible, continuously responsive motion.
+
+The fundamental design approach is not expected to undergo major changes. However, specific angular thresholds, displacement limits, velocity parameters, animation coefficients, and other interaction details may be refined in minor updates.
+
+The purpose of this publication is to share the underlying ideas and core implementation, not to establish permanently fixed numerical parameters.
+
+This TXT guide is not actively maintained for now and may not reflect every parameter or implementation detail of the latest Boulder Launcher release.
+
+The code consists of host-dependent implementation excerpts, not the complete launcher source or a standalone library. Adapt and validate the approach for your own runtime and interaction requirements.
